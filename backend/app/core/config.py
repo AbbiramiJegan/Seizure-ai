@@ -75,6 +75,11 @@ MAX_PENDING_DRAFT_BYTES = int(
 )
 if MAX_PENDING_DRAFT_BYTES <= 0:
     raise RuntimeError("MAX_PENDING_DRAFT_BYTES must be positive")
+# Large EEG archives are staged in parts so each request stays below proxy
+# request-body limits (Cloudflare's free plan rejects bodies over 100 MB).
+UPLOAD_PART_BYTES = _positive_int("UPLOAD_PART_BYTES", 32 * 1024 * 1024)
+if not 1024 * 1024 <= UPLOAD_PART_BYTES <= 90 * 1024 * 1024:
+    raise RuntimeError("UPLOAD_PART_BYTES must be between 1 MiB and 90 MiB")
 MAX_VIDEO_UPLOAD_BYTES = _positive_int("MAX_VIDEO_UPLOAD_BYTES", 512 * 1024 * 1024)
 CLEANUP_INTERVAL_SECONDS = _positive_int("CLEANUP_INTERVAL_SECONDS", 60)
 VIDEO_RETENTION_SECONDS = _positive_int("VIDEO_RETENTION_SECONDS", 24 * 60 * 60)

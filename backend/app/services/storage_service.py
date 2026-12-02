@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import logging
 import fcntl
+import json
 import math
 import shutil
 import re
@@ -37,6 +38,14 @@ from backend.app.research.chb_mit import sidecar_annotations, summary_annotation
 
 class StorageError(ValueError):
     """Raised when an archive or storage operation is unsafe."""
+
+
+class DraftPartError(StorageError):
+    """Raised when one staged upload part does not match its manifest."""
+
+
+class IncompleteDraftError(StorageError):
+    """Raised when a chunked draft is assembled before every part arrived."""
 
 
 _ENCRYPTED_MAGIC = b"MDS01GCM1"
@@ -152,17 +161,30 @@ class SessionStorage:
         return self.draft_dir(draft_id) / "upload.zip.enc"
 
     def draft_size(self, draft_id: str) -> int:
-        """Return a staged ciphertext size without following symlinks."""
+        """Return staged ciphertext size, including received parts, without following symlinks."""
 
         safe_id = self._safe_token(draft_id, "UPL-")
-        path = self._drafts_root(create=False) / safe_id / "upload.zip.enc"
+        draft_root = self._drafts_root(create=False) / safe_id
+        total = 0
+        path = draft_root / "upload.zip.enc"
         try:
             metadata = path.lstat()
         except FileNotFoundError:
-            return 0
-        if not path.is_file() or metadata.st_mode & 0o170000 != 0o100000:
+            pass
+        else:
+            if not path.is_file() or metadata.st_mode & 0o170000 != 0o100000:
+                raise StorageError("Staged upload storage is invalid.")
+            total += metadata.st_size
+        parts = draft_root / "parts"
+        if parts.is_symlink():
             raise StorageError("Staged upload storage is invalid.")
-        return metadata.st_size
+        if parts.is_dir():
+            for part in parts.iterdir():
+                part_metadata = part.lstat()
+                if part_metadata.st_mode & 0o170000 != 0o100000:
+                    raise StorageError("Staged upload storage is invalid.")
+                total += part_metadata.st_size
+        return total
 
     def directory(self, session_id: str, name: str) -> Path:
         """Create and return one approved artifact directory.
@@ -483,6 +505,168 @@ class SessionStorage:
         """Encrypt a ZIP into short-lived private draft storage."""
 
         return await self._encrypt_upload(upload, self.draft_path(draft_id), max_bytes=MAX_UPLOAD_BYTES)
+
+    # -- Chunked drafts -----------------------------------------------------
+    # A large archive arrives as numbered parts so each HTTP request stays
+    # below proxy body limits. Every part is encrypted on arrival with its own
+    # path-bound AES-GCM envelope; assembly authenticates each part and
+    # re-encrypts the stream into the ordinary ``upload.zip.enc`` draft. No
+    # plaintext is written to disk at any point.
+
+    def _draft_parts_dir(self, draft_id: str) -> Path:
+        path = self.draft_dir(draft_id) / "parts"
+        if path.is_symlink() or (path.exists() and not path.is_dir()):
+            raise StorageError("Staged upload storage is invalid.")
+        path.mkdir(exist_ok=True)
+        os.chmod(path, 0o700)
+        return path
+
+    def _draft_manifest_path(self, draft_id: str) -> Path:
+        return self.draft_dir(draft_id) / "manifest.json"
+
+    @staticmethod
+    def _part_name(index: int) -> str:
+        return f"{index:06d}.part.enc"
+
+    def start_chunked_draft(self, draft_id: str, total_bytes: int, part_bytes: int) -> int:
+        """Record the expected size of a chunked draft and return its part count.
+
+        The manifest holds only byte counts; it never contains file names or
+        content.
+        """
+
+        if total_bytes <= 0 or total_bytes > MAX_UPLOAD_BYTES:
+            raise DraftPartError("Upload size is outside the configured limit.")
+        if part_bytes <= 0:
+            raise DraftPartError("Upload part size is invalid.")
+        part_count = math.ceil(total_bytes / part_bytes)
+        manifest = {"total_bytes": total_bytes, "part_bytes": part_bytes, "part_count": part_count}
+        self._draft_parts_dir(draft_id)
+        with self._open_private_output(self._draft_manifest_path(draft_id)) as output:
+            output.write(json.dumps(manifest).encode("ascii"))
+        return part_count
+
+    def chunked_draft_manifest(self, draft_id: str) -> dict[str, int] | None:
+        """Return a chunked draft's byte counts, or ``None`` for ordinary drafts."""
+
+        path = self._draft_manifest_path(draft_id)
+        try:
+            metadata = path.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > 4096:
+            raise StorageError("Staged upload storage is invalid.")
+        try:
+            manifest = json.loads(path.read_bytes())
+            values = {
+                key: int(manifest[key]) for key in ("total_bytes", "part_bytes", "part_count")
+            }
+        except (ValueError, KeyError, TypeError) as exc:
+            raise StorageError("Staged upload storage is invalid.") from exc
+        if values["part_count"] != math.ceil(values["total_bytes"] / values["part_bytes"]):
+            raise StorageError("Staged upload storage is invalid.")
+        return values
+
+    @staticmethod
+    def expected_part_bytes(manifest: dict[str, int], index: int) -> int:
+        """Return the exact plaintext length the manifest expects for one part."""
+
+        if not 0 <= index < manifest["part_count"]:
+            raise DraftPartError("Upload part number is outside this upload.")
+        if index < manifest["part_count"] - 1:
+            return manifest["part_bytes"]
+        return manifest["total_bytes"] - manifest["part_bytes"] * (manifest["part_count"] - 1)
+
+    async def save_draft_part(self, draft_id: str, index: int, upload: UploadFile) -> None:
+        """Encrypt one numbered part; resending a part replaces the earlier copy."""
+
+        manifest = self.chunked_draft_manifest(draft_id)
+        if manifest is None:
+            raise DraftPartError("This upload does not accept parts.")
+        expected = self.expected_part_bytes(manifest, index)
+        destination = self._draft_parts_dir(draft_id) / self._part_name(index)
+        if destination.is_symlink() or (destination.exists() and not destination.is_file()):
+            raise StorageError("Staged upload storage is invalid.")
+        destination.unlink(missing_ok=True)
+        try:
+            await self._encrypt_upload(upload, destination, max_bytes=expected)
+        except StorageError as exc:
+            if "size limit" in str(exc):
+                raise DraftPartError("Upload part is larger than expected.") from exc
+            raise
+        received = destination.stat().st_size - len(_BOUND_ENCRYPTED_MAGIC) - _NONCE_BYTES - _TAG_BYTES
+        if received != expected:
+            destination.unlink(missing_ok=True)
+            raise DraftPartError("Upload part size does not match this upload.")
+
+    def assemble_chunked_draft(self, draft_id: str) -> Path:
+        """Authenticate every part and re-encrypt them into the draft archive."""
+
+        manifest = self.chunked_draft_manifest(draft_id)
+        if manifest is None:
+            raise DraftPartError("This upload does not accept parts.")
+        destination = self.draft_path(draft_id)
+        if destination.exists():
+            return destination
+        parts_dir = self._draft_parts_dir(draft_id)
+        expected_names = [self._part_name(index) for index in range(manifest["part_count"])]
+        present = {candidate.name for candidate in parts_dir.iterdir()}
+        if present != set(expected_names):
+            raise IncompleteDraftError("Some upload parts have not arrived yet.")
+
+        nonce = secrets.token_bytes(_NONCE_BYTES)
+        encryptor = Cipher(algorithms.AES(self._key()), modes.GCM(nonce)).encryptor()
+        encryptor.authenticate_additional_data(self._associated_data(destination))
+        total = 0
+        try:
+            with self._open_private_output(destination) as output:
+                output.write(_BOUND_ENCRYPTED_MAGIC)
+                output.write(nonce)
+                for name in expected_names:
+                    part_path = parts_dir / name
+                    with self._open_private_input(part_path) as source:
+                        total += self._reencrypt_part(source, part_path, encryptor, output)
+                if total != manifest["total_bytes"]:
+                    raise StorageError("Assembled upload size does not match.")
+                output.write(encryptor.finalize())
+                output.write(encryptor.tag)
+                output.flush()
+                os.fsync(output.fileno())
+        except Exception as exc:
+            destination.unlink(missing_ok=True)
+            if isinstance(exc, StorageError):
+                raise
+            raise StorageError("Staged upload parts cannot be assembled.") from exc
+        os.chmod(destination, 0o600)
+        self._remove_tree(parts_dir)
+        self._draft_manifest_path(draft_id).unlink(missing_ok=True)
+        return destination
+
+    def _reencrypt_part(self, source, source_path: Path, encryptor, destination) -> int:
+        """Authenticate one bound part and feed its plaintext into ``encryptor``."""
+
+        size = os.fstat(source.fileno()).st_size
+        if size < len(_BOUND_ENCRYPTED_MAGIC) + _NONCE_BYTES + _TAG_BYTES:
+            raise StorageError("Staged upload part is incomplete.")
+        if source.read(len(_BOUND_ENCRYPTED_MAGIC)) != _BOUND_ENCRYPTED_MAGIC:
+            raise StorageError("Staged upload part is not encrypted.")
+        part_nonce = source.read(_NONCE_BYTES)
+        source.seek(size - _TAG_BYTES)
+        part_tag = source.read(_TAG_BYTES)
+        source.seek(len(_BOUND_ENCRYPTED_MAGIC) + _NONCE_BYTES)
+        remaining = size - len(_BOUND_ENCRYPTED_MAGIC) - _NONCE_BYTES - _TAG_BYTES
+        decryptor = Cipher(algorithms.AES(self._key()), modes.GCM(part_nonce, part_tag)).decryptor()
+        decryptor.authenticate_additional_data(self._associated_data(source_path))
+        plaintext_bytes = remaining
+        while remaining:
+            chunk = source.read(min(1024 * 1024, remaining))
+            if not chunk:
+                raise StorageError("Staged upload part is incomplete.")
+            remaining -= len(chunk)
+            destination.write(encryptor.update(decryptor.update(chunk)))
+        # Raises InvalidTag (wrapped by the caller) if the part was altered.
+        destination.write(encryptor.update(decryptor.finalize()))
+        return plaintext_bytes
 
     async def _encrypt_upload(self, upload: UploadFile, destination: Path, *, max_bytes: int) -> Path:
         """Stream one upload through AES-GCM into an owner-only file."""

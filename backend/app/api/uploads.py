@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from datetime import timedelta
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Form, HTTPException, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Form, HTTPException, Path, Request, Response, status
+from pydantic import BaseModel, Field
 from sqlmodel import Session
 
-from backend.app.core.config import UPLOAD_DRAFT_TTL_SECONDS
+from backend.app.core.config import MAX_UPLOAD_BYTES, UPLOAD_DRAFT_TTL_SECONDS
 from backend.app.core.security import require_owner_auth
 from backend.app.core.stream_upload import UnsupportedRawUpload, request_stream_upload
 from backend.app.database.db import get_session
@@ -20,12 +21,21 @@ from backend.app.database.repository import (
 from backend.app.database.models.eeg import utc_now
 from backend.app.services.session_service import (
     cleanup_expired_drafts,
+    complete_chunked_upload_draft,
+    create_chunked_upload_draft,
     create_upload_draft,
     DRAFT_UPLOAD_LOCK,
     DRAFT_LIFECYCLE_LOCK,
     finalize_upload_draft,
+    receive_upload_draft_part,
+    UploadDraftStateError,
 )
-from backend.app.services.storage_service import SessionStorage, StorageError
+from backend.app.services.storage_service import (
+    DraftPartError,
+    IncompleteDraftError,
+    SessionStorage,
+    StorageError,
+)
 from backend.app.services.processing_capacity import processing_capacity
 from backend.app.privacy.methods import (
     SIGNAL_OBFUSCATION,
@@ -43,10 +53,112 @@ def _public_draft(draft) -> dict:
 
     return {
         "draft_id": draft.draft_id,
-        "status": "staged",
+        # Only a chunked draft still waiting for its parts has no archive path.
+        "status": "receiving" if getattr(draft, "encrypted_path", None) == "" else "staged",
         "created_at": draft.created_at.isoformat(),
         "expires_at": draft.expires_at.isoformat(),
     }
+
+
+class ChunkedDraftRequest(BaseModel):
+    """Declared plaintext size of an archive that will arrive in parts."""
+
+    total_bytes: int = Field(gt=0)
+
+
+@router.post("/drafts/chunked", status_code=status.HTTP_201_CREATED)
+async def start_chunked_upload(
+    body: ChunkedDraftRequest,
+    db: Session = Depends(get_session),
+    current_user: User = Depends(require_owner_auth),
+) -> dict:
+    """Open a draft for an archive too large for one proxied request.
+
+    The client then sends each part to ``/drafts/{draft_id}/parts/{index}``
+    and calls ``/drafts/{draft_id}/complete`` before the usual finalize step.
+    """
+
+    if body.total_bytes > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="The upload exceeds the configured size limit.")
+    storage = SessionStorage()
+    expires_at = utc_now() + timedelta(seconds=UPLOAD_DRAFT_TTL_SECONDS)
+    try:
+        async with DRAFT_UPLOAD_LOCK:
+            cleanup_expired_drafts(db, storage)
+            draft, part_count = await create_chunked_upload_draft(
+                db, storage, body.total_bytes, expires_at, current_user.id
+            )
+            manifest = storage.chunked_draft_manifest(draft.draft_id)
+    except StorageError as exc:
+        raise HTTPException(status_code=503, detail="Private EEG storage is temporarily unavailable.") from exc
+    return {
+        **_public_draft(draft),
+        "part_bytes": manifest["part_bytes"] if manifest else None,
+        "part_count": part_count,
+    }
+
+
+@router.post(
+    "/drafts/{draft_id}/parts/{part_index}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    openapi_extra=binary_upload_openapi(),
+)
+async def upload_draft_part(
+    draft_id: str,
+    request: Request,
+    part_index: int = Path(ge=0),
+    db: Session = Depends(get_session),
+    current_user: User = Depends(require_owner_auth),
+) -> Response:
+    """Encrypt one numbered part of a chunked draft. Resending a part replaces it."""
+
+    try:
+        part = request_stream_upload(
+            request,
+            filename="recordings.zip.part",
+            content_type="application/octet-stream",
+        )
+    except UnsupportedRawUpload as exc:
+        raise HTTPException(status_code=415, detail=str(exc)) from exc
+    storage = SessionStorage()
+    try:
+        async with DRAFT_UPLOAD_LOCK:
+            await receive_upload_draft_part(
+                db, storage, draft_id, part_index, part, current_user.id
+            )
+    except UploadDraftStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except DraftPartError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except StorageError as exc:
+        raise HTTPException(status_code=503, detail="Private EEG storage is temporarily unavailable.") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    finally:
+        await part.close()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/drafts/{draft_id}/complete")
+def complete_chunked_upload(
+    draft_id: str,
+    db: Session = Depends(get_session),
+    current_user: User = Depends(require_owner_auth),
+) -> dict:
+    """Assemble a chunked draft so it can be finalized like any other draft."""
+
+    storage = SessionStorage()
+    try:
+        draft = complete_chunked_upload_draft(db, storage, draft_id, current_user.id)
+    except IncompleteDraftError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except DraftPartError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except StorageError as exc:
+        raise HTTPException(status_code=503, detail="Private EEG storage is temporarily unavailable.") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return _public_draft(draft)
 
 
 @router.post(
@@ -199,6 +311,8 @@ def finalize_staged_upload(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except StorageError as exc:
             raise HTTPException(status_code=503, detail="Private EEG storage is temporarily unavailable.") from exc
+        except UploadDraftStateError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         session = finalization.session

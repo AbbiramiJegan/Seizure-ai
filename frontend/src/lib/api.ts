@@ -1140,18 +1140,101 @@ export async function stageUpload(
     writeStubDrafts([draft, ...readStubDrafts()]);
     return draft;
   }
-  const response = await uploadBinary<{
-    draft_id: string;
-    status: "staged";
-    created_at: string;
-    expires_at: string;
-  }>("/api/uploads/drafts", file, onProgress, signal);
+  if (file.size > CHUNKED_UPLOAD_THRESHOLD_BYTES)
+    return stageChunkedUpload(file, onProgress, signal);
+  const response = await uploadBinary<BackendDraftResponse>(
+    "/api/uploads/drafts",
+    file,
+    onProgress,
+    signal,
+  );
+  return draftFromBackend(response);
+}
+
+/**
+ * Archives above this size are sent in parts. Proxies in front of the API
+ * (Cloudflare's free plan allows 100 MB) reject larger single request bodies.
+ */
+export const CHUNKED_UPLOAD_THRESHOLD_BYTES = 48 * 1024 * 1024;
+const PART_ATTEMPTS = 4;
+
+type BackendDraftResponse = {
+  draft_id: string;
+  status: "staged";
+  created_at: string;
+  expires_at: string;
+};
+
+function draftFromBackend(response: BackendDraftResponse): UploadDraft {
   return {
     draftId: response.draft_id,
-    status: response.status,
+    status: "staged",
     createdAt: response.created_at,
     expiresAt: response.expires_at,
   };
+}
+
+async function stageChunkedUpload(
+  file: File,
+  onProgress: (progress: number) => void,
+  signal?: AbortSignal,
+): Promise<UploadDraft> {
+  const started = await postJson<{
+    draft_id: string;
+    part_bytes: number;
+    part_count: number;
+  }>("/api/uploads/drafts/chunked", { total_bytes: file.size }, signal);
+  const draftPath = `/api/uploads/drafts/${encodeURIComponent(started.draft_id)}`;
+  try {
+    for (let index = 0; index < started.part_count; index += 1) {
+      const start = index * started.part_bytes;
+      const part = file.slice(
+        start,
+        Math.min(file.size, start + started.part_bytes),
+      );
+      await uploadPartWithRetry(
+        `${draftPath}/parts/${index}`,
+        part,
+        (percent) => {
+          const sent = start + (part.size * percent) / 100;
+          // 100% is reported only after the server has assembled the parts.
+          onProgress(Math.min(99, Math.floor((sent / file.size) * 100)));
+        },
+        signal,
+      );
+    }
+    const completed = await postJson<BackendDraftResponse>(
+      `${draftPath}/complete`,
+      {},
+      signal,
+    );
+    onProgress(100);
+    return draftFromBackend(completed);
+  } catch (error) {
+    // Free the server-side quota; the draft would otherwise expire on its own.
+    void deleteUploadDraft(started.draft_id).catch(() => undefined);
+    throw error;
+  }
+}
+
+async function uploadPartWithRetry(
+  path: string,
+  part: Blob,
+  onProgress: (progress: number) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await uploadBinary<unknown>(path, part, onProgress, signal);
+      return;
+    } catch (error) {
+      // Resending a part replaces the earlier copy, so a retry is safe.
+      if (attempt >= PART_ATTEMPTS || !shouldRetryRequest(error)) throw error;
+      await wait(pollRetryDelay(attempt, 1000, 8000));
+      if (signal?.aborted)
+        throw new DOMException("Upload aborted.", "AbortError");
+    }
+  }
 }
 
 export async function finalizeUploadDraft(

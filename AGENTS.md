@@ -153,6 +153,9 @@ workflow is asynchronous:
 ```text
 POST /api/sessions/upload
 POST /api/uploads/drafts
+POST /api/uploads/drafts/chunked
+POST /api/uploads/drafts/{draft_id}/parts/{part_index}
+POST /api/uploads/drafts/{draft_id}/complete
 GET  /api/uploads/drafts/{draft_id}
 POST /api/uploads/drafts/{draft_id}/finalize
 DELETE /api/uploads/drafts/{draft_id}
@@ -188,6 +191,12 @@ owner-filtered workflow. Its optional Nicolet sync mapping is a metadata link,
 not a combined model or diagnosis. EEG processing-stage history is serialized as
 safe stage/status/timing metadata only; do not add source filenames or error
 details.
+
+EEG archives over 48 MiB are staged in parts (`UPLOAD_PART_BYTES`, default
+32 MiB) so each request stays below proxy body limits such as Cloudflare's
+100 MB. Each part is encrypted on arrival; `complete` authenticates every part
+and re-encrypts them into the ordinary draft before the usual finalize step.
+No plaintext reaches disk.
 
 The VEEG sync-group finalize request body includes `expected_source_names`; the
 server compares their case-scoped HMAC multiset with accepted group uploads

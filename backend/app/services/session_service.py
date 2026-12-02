@@ -21,6 +21,7 @@ from backend.app.core.config import (
     MAX_ACTIVE_UPLOAD_DRAFTS,
     MAX_PENDING_DRAFT_BYTES,
     UPLOAD_DRAFT_TTL_SECONDS,
+    UPLOAD_PART_BYTES,
 )
 from backend.app.database.db import engine
 from backend.app.database.models.eeg import (
@@ -111,12 +112,16 @@ def new_draft_id() -> str:
     return f"UPL-{secrets.token_hex(16).upper()}"
 
 
+def _as_utc(value: datetime) -> datetime:
+    """Treat naive database timestamps (SQLite) as UTC."""
+
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+
+
 def _is_expired(expires_at: datetime) -> bool:
     """Compare a database expiry timestamp safely across SQLite and PostgreSQL."""
 
-    if expires_at.tzinfo is None:
-        expires_at = expires_at.replace(tzinfo=timezone.utc)
-    return expires_at <= utc_now()
+    return _as_utc(expires_at) <= utc_now()
 
 
 def cleanup_expired_drafts(db: Session, storage: SessionStorage) -> None:
@@ -273,6 +278,105 @@ async def create_upload_draft(
         await archive.close()
 
 
+class UploadDraftStateError(ValueError):
+    """Raised when a draft is used out of order (parts after completion, etc.)."""
+
+
+async def create_chunked_upload_draft(
+    db: Session,
+    storage: SessionStorage,
+    total_bytes: int,
+    expires_at: datetime,
+    owner_user_id: int | None = None,
+    *,
+    part_bytes: int = UPLOAD_PART_BYTES,
+) -> tuple[UploadDraft, int]:
+    """Open a draft that will receive an archive in numbered encrypted parts.
+
+    The same per-owner draft count and pending-byte limits as single-request
+    drafts apply, using the declared total so a client cannot reserve more
+    than its quota part by part.
+    """
+
+    existing_drafts = list_upload_drafts_for_owner(db, owner_user_id)
+    if len(existing_drafts) >= MAX_ACTIVE_UPLOAD_DRAFTS:
+        raise StorageError("Too many staged uploads are waiting for completion.")
+    if _pending_draft_bytes(db, storage, owner_user_id) + total_bytes > MAX_PENDING_DRAFT_BYTES:
+        raise StorageError("Staged upload storage is full for this account.")
+
+    draft_id = new_draft_id()
+    draft = UploadDraft(
+        owner_user_id=owner_user_id,
+        draft_id=draft_id,
+        encrypted_path="",
+        expires_at=expires_at,
+    )
+    db.add(draft)
+    db.flush()
+    try:
+        part_count = storage.start_chunked_draft(draft_id, total_bytes, part_bytes)
+        db.commit()
+        db.refresh(draft)
+        return draft, part_count
+    except Exception:
+        db.rollback()
+        storage.delete_draft(draft_id)
+        raise
+
+
+def _receiving_draft(db: Session, draft_id: str, owner_user_id: int | None) -> UploadDraft:
+    draft = get_upload_draft(db, draft_id, owner_user_id)
+    if draft is None or _is_expired(draft.expires_at):
+        raise ValueError("Upload draft was not found or has expired.")
+    if draft.encrypted_path:
+        raise UploadDraftStateError("This upload is already complete.")
+    return draft
+
+
+async def receive_upload_draft_part(
+    db: Session,
+    storage: SessionStorage,
+    draft_id: str,
+    part_index: int,
+    part: UploadFile,
+    owner_user_id: int | None = None,
+) -> None:
+    """Encrypt one part and extend the draft's expiry while parts keep arriving."""
+
+    draft = _receiving_draft(db, draft_id, owner_user_id)
+    await storage.save_draft_part(draft.draft_id, part_index, part)
+    renewed = utc_now() + timedelta(seconds=UPLOAD_DRAFT_TTL_SECONDS)
+    if _as_utc(draft.expires_at) < renewed:
+        draft.expires_at = renewed
+        db.add(draft)
+        db.commit()
+
+
+@serialize_draft_lifecycle
+def complete_chunked_upload_draft(
+    db: Session,
+    storage: SessionStorage,
+    draft_id: str,
+    owner_user_id: int | None = None,
+) -> UploadDraft:
+    """Assemble every received part into the encrypted draft archive.
+
+    Repeating the call after success returns the same staged draft.
+    """
+
+    draft = get_upload_draft(db, draft_id, owner_user_id, for_update=True)
+    if draft is None or _is_expired(draft.expires_at):
+        raise ValueError("Upload draft was not found or has expired.")
+    if draft.encrypted_path:
+        return draft
+    encrypted_path = storage.assemble_chunked_draft(draft.draft_id)
+    draft.encrypted_path = str(encrypted_path)
+    db.add(draft)
+    db.commit()
+    db.refresh(draft)
+    return draft
+
+
 @serialize_draft_lifecycle
 def finalize_upload_draft(
     db: Session,
@@ -306,6 +410,8 @@ def finalize_upload_draft(
         db.delete(draft)
         db.commit()
         raise ValueError("Upload draft has expired. Choose the archive again.")
+    if not draft.encrypted_path:
+        raise UploadDraftStateError("This upload is still receiving parts.")
 
     ensure_case_reference(db, case_id, owner_user_id)
     profile = canonical_privacy_profile(privacy_methods if privacy_methods is not None else privacy_method)

@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import re
+
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from backend.app.core.config import MAX_UPLOAD_BYTES, MAX_VIDEO_UPLOAD_BYTES
+from backend.app.core.config import MAX_UPLOAD_BYTES, MAX_VIDEO_UPLOAD_BYTES, UPLOAD_PART_BYTES
 from backend.app.core.stream_upload import RequestBodyTooLarge
 
 
 REQUEST_BODY_OVERHEAD_BYTES = 1024 * 1024
 _AUTH_BODY_LIMIT_BYTES = 1024 * 1024
+_SMALL_JSON_BODY_LIMIT_BYTES = 16 * 1024
+_DRAFT_PART_PATH = re.compile(r"^/api/uploads/drafts/[^/]+/parts/[^/]+$")
 
 
 class RequestBodyLimitMiddleware:
@@ -29,6 +33,10 @@ class RequestBodyLimitMiddleware:
         path = scope.get("path", "")
         if path in {"/api/sessions/upload", "/api/uploads/drafts"}:
             return MAX_UPLOAD_BYTES + REQUEST_BODY_OVERHEAD_BYTES
+        if _DRAFT_PART_PATH.match(path):
+            return UPLOAD_PART_BYTES
+        if path == "/api/uploads/drafts/chunked":
+            return _SMALL_JSON_BODY_LIMIT_BYTES
         if path in {
             "/api/video-detection/jobs",
             "/api/video-detection/preflight",

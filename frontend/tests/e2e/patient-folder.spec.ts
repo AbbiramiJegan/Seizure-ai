@@ -1778,6 +1778,119 @@ test("shows a safe message for a structured upload validation error", async ({
   }
 });
 
+test("large EEG archives are sent in parts below the proxy request limit", async ({
+  page,
+}) => {
+  test.skip(
+    process.env.NEXT_PUBLIC_USE_API_STUB !== "false",
+    "Run with NEXT_PUBLIC_USE_API_STUB=false to verify intercepted chunked uploads.",
+  );
+  const partBytes = 20 * 1024 * 1024;
+  let declaredTotal = 0;
+  const receivedParts = new Map<number, number>();
+  let completed = false;
+  let finalizedDraft = "";
+  let singleRequestUploads = 0;
+
+  await page.route("**/api/patient-report", (route) =>
+    route.fulfill({
+      json: {
+        draft: {
+          details: [{ label: "Findings", value: "Synthetic finding." }],
+          truncated: false,
+        },
+      },
+    }),
+  );
+  await page.route("**/api/uploads/drafts", (route) => {
+    singleRequestUploads += 1;
+    return route.fulfill({ status: 500, json: { detail: "unexpected" } });
+  });
+  await page.route("**/api/uploads/drafts/chunked", (route) => {
+    declaredTotal = (route.request().postDataJSON() as { total_bytes: number })
+      .total_bytes;
+    return route.fulfill({
+      status: 201,
+      json: {
+        draft_id: "UPL-CHUNKED",
+        status: "receiving",
+        created_at: "2026-09-27T00:00:00Z",
+        expires_at: "2026-09-28T00:00:00Z",
+        part_bytes: partBytes,
+        part_count: Math.ceil(declaredTotal / partBytes),
+      },
+    });
+  });
+  let failedOnce = false;
+  await page.route("**/api/uploads/drafts/UPL-CHUNKED/parts/*", (route) => {
+    const index = Number(
+      new URL(route.request().url()).pathname.split("/").pop(),
+    );
+    // The first attempt at part 1 fails like a dropped connection; the
+    // browser must resend that part rather than restart the upload.
+    if (index === 1 && !failedOnce) {
+      failedOnce = true;
+      return route.fulfill({ status: 502, body: "" });
+    }
+    receivedParts.set(index, route.request().postDataBuffer()?.length ?? 0);
+    return route.fulfill({ status: 204, body: "" });
+  });
+  await page.route("**/api/uploads/drafts/UPL-CHUNKED/complete", (route) => {
+    completed = true;
+    return route.fulfill({
+      json: {
+        draft_id: "UPL-CHUNKED",
+        status: "staged",
+        created_at: "2026-09-27T00:00:00Z",
+        expires_at: "2026-09-28T00:00:00Z",
+      },
+    });
+  });
+  await page.route("**/api/uploads/drafts/UPL-CHUNKED/finalize", (route) => {
+    finalizedDraft = "UPL-CHUNKED";
+    return route.fulfill({
+      status: 202,
+      json: {
+        session_id: "MDS-CHUNKED",
+        case_id: "CASE-CHUNKED",
+        status: "queued",
+      },
+    });
+  });
+
+  const scratch = process.env.TMPDIR;
+  if (!scratch)
+    throw new Error("TMPDIR is required for isolated browser fixtures.");
+  const folder = mkdtempSync(join(scratch, "mds01-chunked-upload-test-"));
+  try {
+    // 50 MiB of synthetic zero bytes: above the 48 MiB chunking threshold.
+    writeFileSync(join(folder, "recording.e"), Buffer.alloc(50 * 1024 * 1024));
+    writeFileSync(join(folder, "report.doc"), "synthetic-report");
+    await page.goto("/upload");
+    await page
+      .locator('input[type="file"][webkitdirectory]')
+      .setInputFiles(folder);
+    await page.getByRole("button", { name: "Start processing" }).click();
+
+    await expect
+      .poll(() => finalizedDraft, { timeout: 60_000 })
+      .toBe("UPL-CHUNKED");
+    expect(singleRequestUploads).toBe(0);
+    expect(completed).toBe(true);
+    expect(declaredTotal).toBeGreaterThan(50 * 1024 * 1024);
+    expect([...receivedParts.keys()].sort()).toEqual([0, 1, 2]);
+    expect(receivedParts.get(0)).toBe(partBytes);
+    expect(receivedParts.get(1)).toBe(partBytes);
+    expect(
+      [...receivedParts.values()].reduce((sum, size) => sum + size, 0),
+    ).toBe(declaredTotal);
+    for (const size of receivedParts.values())
+      expect(size).toBeLessThan(100 * 1000 * 1000);
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
 test("video privacy-gate failures stay visible before model scoring", async ({
   page,
 }) => {
