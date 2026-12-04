@@ -383,6 +383,11 @@ function ResultContent({ recordId }: { recordId: string }) {
         ? "text-amber"
         : "text-teal-dark";
 
+  const plainExplanationOrder = [...result.researchAttributions]
+    .filter((attribution) => attribution.method === "integrated-gradients")
+    .sort((left, right) => left.windowStartSeconds - right.windowStartSeconds);
+  const hasPlainExplanations = plainExplanationOrder.length > 0;
+
   return (
     <div className="page-frame">
       <div className="animate-enter-up">
@@ -697,18 +702,28 @@ function ResultContent({ recordId }: { recordId: string }) {
             aria-labelledby="model-contribution-heading"
           >
             <h2 id="model-contribution-heading" className="font-semibold">
-              Model contribution
+              {hasPlainExplanations
+                ? "Why the AI raised a flag"
+                : "Model contribution"}
             </h2>
             <p className="mt-2 text-sm text-ink-muted">
-              Attribution describes the model score. It does not localize
-              seizure origin.
+              {hasPlainExplanations
+                ? `The AI flagged ${result.researchAttributions.length === 1 ? "1 event" : `${result.researchAttributions.length} events`} for review. For each one, see where on the head and when the AI reacted, and what to check on the EEG.`
+                : "Attribution describes the model score. It does not localize seizure origin."}
             </p>
             {result.researchAttributions.length ? (
-              result.researchAttributions.map((attribution) =>
+              (hasPlainExplanations
+                ? plainExplanationOrder
+                : result.researchAttributions
+              ).map((attribution) =>
                 attribution.method === "integrated-gradients" ? (
                   <ModelContributionSummary
                     key={attribution.windowIndex}
                     attribution={attribution}
+                    index={plainExplanationOrder.indexOf(attribution)}
+                    total={plainExplanationOrder.length}
+                    markers={result.annotationEvents}
+                    hasLinkedVideo={linkedVideoClips.length > 0}
                     onSelectTime={selectEegTime}
                   />
                 ) : (
@@ -775,9 +790,9 @@ function ResultContent({ recordId }: { recordId: string }) {
               )
             ) : (
               <p className="mt-3 text-sm text-ink-muted">
-                Attribution unavailable. A compatible model and reviewed
-                background dataset are required; scores alone do not explain the
-                model.
+                {result.flaggedWindowCount === 0
+                  ? "The AI did not flag anything in this recording, so there is nothing to explain."
+                  : "Attribution unavailable. A compatible model and reviewed background dataset are required; scores alone do not explain the model."}
               </p>
             )}
           </section>

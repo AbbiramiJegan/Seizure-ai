@@ -1,230 +1,240 @@
 "use client";
 
-import type { ResearchAttribution } from "@/lib/types";
+import { EegHeadMap } from "./EegHeadMap";
+import { Icon } from "./Icon";
+import {
+  clock,
+  nearbyMarkers,
+  markerLabel,
+  regionName,
+  reviewPrompts,
+  scoreChangeIfRemoved,
+  splitByEffect,
+  timeFocus,
+  whatTheAiSaw,
+  type PromptLevel,
+} from "@/lib/eegExplanation";
+import type { EegAnnotationEvent, ResearchAttribution } from "@/lib/types";
 
-type Channel = ResearchAttribution["channelScores"][number];
-
-/** Score change below this is treated as "no real effect". */
-const MIN_EFFECT = 0.01;
 const SHOWN_PER_SIDE = 4;
 
 /**
- * Plain-language view of one SeizureTransformer research attribution.
+ * Clinician-facing explanation of one AI-flagged EEG event.
  *
- * Leads with direction ("raised" / "held down", from electrode occlusion),
- * then timing (from Integrated Gradients), and keeps the raw numbers in a
- * collapsed technical section.
+ * Order follows how a reviewer works: what was flagged and how strongly,
+ * where on the head, what to check, and when to look.
  */
 export function ModelContributionSummary({
   attribution,
+  index,
+  total,
+  markers,
+  hasLinkedVideo,
   onSelectTime,
 }: {
   attribution: ResearchAttribution;
+  index: number;
+  total: number;
+  markers: EegAnnotationEvent[];
+  hasLinkedVideo: boolean;
   onSelectTime: (seconds: number) => void;
 }) {
-  const withEffect = attribution.channelScores.filter(
-    (channel) => typeof channel.occlusionScoreDrop === "number",
-  );
-  const raised = withEffect
-    .filter((channel) => (channel.occlusionScoreDrop ?? 0) >= MIN_EFFECT)
-    .sort((a, b) => (b.occlusionScoreDrop ?? 0) - (a.occlusionScoreDrop ?? 0))
-    .slice(0, SHOWN_PER_SIDE);
-  const heldDown = withEffect
-    .filter((channel) => (channel.occlusionScoreDrop ?? 0) <= -MIN_EFFECT)
-    .sort((a, b) => (a.occlusionScoreDrop ?? 0) - (b.occlusionScoreDrop ?? 0))
-    .slice(0, SHOWN_PER_SIDE);
-  const largest = Math.max(
-    ...withEffect.map((channel) => Math.abs(channel.occlusionScoreDrop ?? 0)),
-    1e-9,
-  );
-
-  const binTotals = attribution.timeBins.map((bin) =>
-    bin.channelScores.reduce((sum, value) => sum + Math.abs(value), 0),
-  );
-  const peakTotal = Math.max(...binTotals, 1e-12);
-  const peakBin = attribution.timeBins[binTotals.indexOf(peakTotal)];
-  const absolute = (offset: number) => attribution.windowStartSeconds + offset;
-  const contextStart = attribution.timeBins[0]?.startSeconds ?? 0;
-  const contextEnd =
-    attribution.timeBins[attribution.timeBins.length - 1]?.endSeconds ?? 0;
+  const split = splitByEffect(attribution);
+  const focus = timeFocus(attribution);
+  const prompts = reviewPrompts(attribution, split, focus, markers);
+  const duration =
+    attribution.windowEndSeconds - attribution.windowStartSeconds;
+  const reviewAt = focus?.peakStart ?? attribution.windowStartSeconds;
 
   return (
-    <div className="mt-4 rounded-lg border border-rule bg-surface-soft p-4">
-      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+    <article
+      className="mt-4 overflow-hidden rounded-lg border border-rule bg-surface-soft"
+      aria-label={`AI flag ${index + 1}`}
+    >
+      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-rule px-4 py-3">
+        <div>
+          <p className="text-xs font-semibold uppercase tracking-wide text-ink-muted">
+            AI flag {index + 1}
+            {total > 1 ? ` of ${total}` : ""}
+          </p>
+          <p className="text-lg font-semibold">
+            {clock(attribution.windowStartSeconds)} –{" "}
+            {clock(attribution.windowEndSeconds)}
+            <span className="ml-2 text-sm font-normal text-ink-muted">
+              ({Math.round(duration)} s)
+            </span>
+          </p>
+        </div>
         <button
           type="button"
-          className="font-semibold underline"
-          onClick={() => onSelectTime(attribution.windowStartSeconds)}
+          className="rounded-md bg-teal px-4 py-2 text-sm font-semibold text-white hover:bg-teal-dark"
+          onClick={() => onSelectTime(reviewAt)}
         >
-          Flagged event {clock(attribution.windowStartSeconds)}–
-          {clock(attribution.windowEndSeconds)}
+          Review on EEG{hasLinkedVideo ? " & video" : ""} ▸
         </button>
-        <span className="text-sm text-ink-muted">
-          peak score {attribution.score.toFixed(3)}
-        </span>
-      </div>
+      </header>
 
-      {attribution.crossesModelWindowBoundary ? (
-        <p className="mt-2 rounded border border-amber/30 bg-amber-soft px-3 py-2 text-sm text-amber">
-          <span aria-hidden="true">⚠ </span>
-          This event sits on the edge between two of the model&apos;s 60-second
-          windows. Scores there can be artificially high, so check the waveform
-          before relying on this flag.
-        </p>
-      ) : null}
-
-      <p className="mt-3 text-sm">{summarySentence(raised, heldDown)}</p>
-
-      <div className="mt-3 grid gap-4 sm:grid-cols-2">
-        <EffectList
-          title="Raised the score"
-          marker="▲"
-          tone="raise"
-          channels={raised}
-          largest={largest}
-          empty="No electrode clearly raised the score."
-        />
-        <EffectList
-          title="Held the score down"
-          marker="▼"
-          tone="lower"
-          channels={heldDown}
-          largest={largest}
-          empty="No electrode clearly held the score down."
-        />
-      </div>
-
-      {peakBin ? (
-        <div className="mt-4">
-          <p className="text-sm">
-            <span className="font-semibold">When it mattered most: </span>
-            <button
-              type="button"
-              className="underline"
-              onClick={() => onSelectTime(absolute(peakBin.startSeconds))}
-            >
-              {clock(absolute(peakBin.startSeconds))}–
-              {clock(absolute(peakBin.endSeconds))}
-            </button>
-          </p>
-          <div
-            className="mt-2 flex overflow-hidden rounded"
-            aria-label="Influence over time"
-          >
-            {attribution.timeBins.map((bin, index) => (
-              <button
-                type="button"
-                key={bin.startSeconds}
-                className="h-6 flex-1 bg-teal"
-                style={{
-                  opacity: 0.12 + (0.88 * binTotals[index]) / peakTotal,
-                }}
-                aria-label={`Influence at ${clock(absolute(bin.startSeconds))}`}
-                title={clock(absolute(bin.startSeconds))}
-                onClick={() => onSelectTime(absolute(bin.startSeconds))}
-              />
-            ))}
-          </div>
-          <div className="mt-1 flex justify-between text-xs text-ink-muted">
-            <span>{clock(absolute(contextStart))}</span>
-            <span>darker = more influence · click to view</span>
-            <span>{clock(absolute(contextEnd))}</span>
+      <div className="grid gap-5 p-4 lg:grid-cols-[minmax(0,280px)_minmax(0,1fr)]">
+        <div>
+          <ScoreScale
+            score={attribution.score}
+            threshold={attribution.threshold}
+          />
+          <div className="mt-4">
+            <EegHeadMap attribution={attribution} largest={split.largest} />
           </div>
         </div>
+
+        <div className="min-w-0">
+          <h3 className="text-sm font-semibold">What the AI reacted to</h3>
+          <p className="mt-1 text-sm">{whatTheAiSaw(split, focus)}</p>
+
+          <div className="mt-3 grid gap-4 sm:grid-cols-2">
+            <EffectList
+              title="Pushed towards an alert"
+              tone="towards"
+              channels={split.raised.slice(0, SHOWN_PER_SIDE)}
+              largest={split.largest}
+              empty="No electrode stood out."
+            />
+            <EffectList
+              title="Pushed against an alert"
+              tone="against"
+              channels={split.heldDown.slice(0, SHOWN_PER_SIDE)}
+              largest={split.largest}
+              empty="No electrode stood out."
+            />
+          </div>
+
+          {prompts.length ? (
+            <>
+              <h3 className="mt-5 text-sm font-semibold">Points to check</h3>
+              <ul className="mt-2 grid gap-2">
+                {prompts.map((prompt) => (
+                  <li key={prompt.title}>
+                    <PromptCard
+                      level={prompt.level}
+                      title={prompt.title}
+                      detail={prompt.detail}
+                      onSelect={
+                        prompt.seconds === undefined
+                          ? undefined
+                          : () => onSelectTime(prompt.seconds as number)
+                      }
+                    />
+                  </li>
+                ))}
+              </ul>
+            </>
+          ) : null}
+        </div>
+      </div>
+
+      {focus ? (
+        <EventTimeline
+          attribution={attribution}
+          focus={focus}
+          markers={markers}
+          onSelectTime={onSelectTime}
+        />
       ) : null}
 
-      <p className="mt-4 text-xs text-ink-muted">
-        How to read this: an electrode &ldquo;raised the score&rdquo; if the
-        score falls when that electrode is removed, and &ldquo;held it
-        down&rdquo; if the score rises. This shows what the model reacted to,
-        not where a seizure starts.
-      </p>
-
-      <details className="mt-3 text-xs">
-        <summary className="cursor-pointer text-ink-muted">
-          Technical details
-        </summary>
-        <p className="mt-2 text-ink-muted">
-          Integrated Gradients (influence) with an electrode-occlusion check
-          (score change when the electrode is set to zero). Peak score{" "}
-          {attribution.score.toFixed(3)}; threshold{" "}
-          {attribution.threshold.toFixed(2)}.
+      <footer className="border-t border-rule px-4 py-3 text-xs text-ink-muted">
+        <p>
+          This shows what the AI reacted to so you can check its finding. It is
+          not a diagnosis and does not show where a seizure starts.
+          {hasLinkedVideo
+            ? " Linked video jumps to the same moment when you review on the EEG."
+            : ""}
         </p>
-        <table className="mt-2 w-full max-w-md text-left">
-          <thead>
-            <tr className="text-ink-muted">
-              <th className="py-1 font-normal">Electrode</th>
-              <th className="py-1 font-normal">Influence</th>
-              <th className="py-1 font-normal">Score change if removed</th>
-            </tr>
-          </thead>
-          <tbody>
-            {[...attribution.channelScores]
-              .sort(
-                (a, b) => b.meanAbsoluteAttribution - a.meanAbsoluteAttribution,
-              )
-              .map((channel) => (
-                <tr key={channel.label} className="border-t border-rule">
-                  <td className="py-1">{channel.label}</td>
-                  <td className="py-1">
-                    {channel.meanAbsoluteAttribution.toPrecision(3)}
-                  </td>
-                  <td className="py-1">
-                    {channel.occlusionScoreDrop === undefined
-                      ? "–"
-                      : signed(-channel.occlusionScoreDrop)}
-                  </td>
-                </tr>
-              ))}
-          </tbody>
-        </table>
-      </details>
+        <TechnicalDetails attribution={attribution} />
+      </footer>
+    </article>
+  );
+}
+
+function ScoreScale({
+  score,
+  threshold,
+}: {
+  score: number;
+  threshold: number;
+}) {
+  const pct = (value: number) => `${Math.min(100, Math.max(0, value * 100))}%`;
+  return (
+    <div>
+      <div className="flex items-baseline justify-between text-sm">
+        <span className="font-semibold">AI score</span>
+        <span>
+          <span className="text-lg font-semibold">{score.toFixed(2)}</span>
+          <span className="text-ink-muted"> / 1.00</span>
+        </span>
+      </div>
+      <div
+        className="relative mt-2 h-3 rounded-full bg-black/10"
+        role="img"
+        aria-label={`AI score ${score.toFixed(2)}, alert level ${threshold.toFixed(2)}`}
+      >
+        <div
+          className="absolute inset-y-0 left-0 rounded-full bg-amber"
+          style={{ width: pct(score) }}
+        />
+        <div
+          className="absolute -top-1 h-5 w-0.5 bg-ink"
+          style={{ left: pct(threshold) }}
+          aria-hidden="true"
+        />
+      </div>
+      <p className="mt-1 text-xs text-ink-muted">
+        Alert level {threshold.toFixed(2)} (black line). The score shows how
+        strongly the AI reacted — it is not the chance of a seizure.
+      </p>
     </div>
   );
 }
 
 function EffectList({
   title,
-  marker,
   tone,
   channels,
   largest,
   empty,
 }: {
   title: string;
-  marker: string;
-  tone: "raise" | "lower";
-  channels: Channel[];
+  tone: "towards" | "against";
+  channels: ResearchAttribution["channelScores"];
   largest: number;
   empty: string;
 }) {
-  const bar = tone === "raise" ? "bg-red" : "bg-teal";
-  const text = tone === "raise" ? "text-red" : "text-teal-dark";
+  const towards = tone === "towards";
   return (
     <div>
-      <h3 className={`text-sm font-semibold ${text}`}>
-        <span aria-hidden="true">{marker} </span>
+      <h4
+        className={`text-xs font-semibold uppercase tracking-wide ${towards ? "text-red" : "text-teal-dark"}`}
+      >
+        <span aria-hidden="true">{towards ? "▲ " : "▼ "}</span>
         {title}
-      </h3>
+      </h4>
       {channels.length ? (
-        <ul className="mt-2 grid gap-1.5 text-sm">
+        <ul className="mt-2 grid gap-1.5">
           {channels.map((channel) => {
-            const size = Math.abs(channel.occlusionScoreDrop ?? 0);
+            const size = Math.abs(scoreChangeIfRemoved(channel));
             return (
-              <li
-                key={channel.label}
-                className="grid grid-cols-[2.5rem_1fr_4.5rem] items-center gap-2"
-              >
-                <span className="font-medium">{channel.label}</span>
-                <span className="h-2.5 rounded bg-black/10">
-                  <span
-                    className={`block h-2.5 rounded ${bar}`}
-                    style={{ width: `${Math.max(4, (100 * size) / largest)}%` }}
+              <li key={channel.label} className="text-sm">
+                <div className="flex items-baseline justify-between gap-2">
+                  <span>
+                    <span className="font-semibold">{channel.label}</span>{" "}
+                    <span className="text-ink-muted">
+                      {regionName(channel.label)}
+                    </span>
+                  </span>
+                </div>
+                <div className="mt-0.5 h-1.5 rounded bg-black/10">
+                  <div
+                    className={`h-1.5 rounded ${towards ? "bg-red" : "bg-teal"}`}
+                    style={{ width: `${Math.max(5, (100 * size) / largest)}%` }}
                   />
-                </span>
-                <span className="text-xs text-ink-muted">
-                  {sideOf(channel.label)}
-                </span>
+                </div>
               </li>
             );
           })}
@@ -236,54 +246,239 @@ function EffectList({
   );
 }
 
-function summarySentence(raised: Channel[], heldDown: Channel[]): string {
-  if (!raised.length && !heldDown.length) {
-    return "No single electrode changed the score much on its own.";
+const PROMPT_STYLE: Record<
+  PromptLevel,
+  {
+    box: string;
+    icon: "alert" | "activity" | "info";
+    tint: string;
+    label: string;
   }
-  const parts: string[] = [];
-  if (raised.length) {
-    parts.push(
-      `raised mostly by ${names(raised.slice(0, 3))}${sides(raised.slice(0, 3))}`,
-    );
-  }
-  if (heldDown.length) {
-    parts.push(
-      `held down by ${names(heldDown.slice(0, 3))}${sides(heldDown.slice(0, 3))}`,
-    );
-  }
-  return `In short: the model's score here was ${parts.join(", and ")}.`;
+> = {
+  caution: {
+    box: "border-amber/40 bg-amber-soft",
+    icon: "alert",
+    tint: "text-amber",
+    label: "Caution",
+  },
+  check: {
+    box: "border-rule bg-surface",
+    icon: "activity",
+    tint: "text-teal-dark",
+    label: "Check",
+  },
+  info: {
+    box: "border-rule bg-surface",
+    icon: "info",
+    tint: "text-ink-muted",
+    label: "Note",
+  },
+};
+
+function PromptCard({
+  level,
+  title,
+  detail,
+  onSelect,
+}: {
+  level: PromptLevel;
+  title: string;
+  detail: string;
+  onSelect?: () => void;
+}) {
+  const style = PROMPT_STYLE[level];
+  return (
+    <div
+      className={`flex items-start gap-3 rounded-md border px-3 py-2 ${style.box}`}
+    >
+      <Icon
+        name={style.icon}
+        className={`mt-0.5 size-5 shrink-0 ${style.tint}`}
+      />
+      <div className="min-w-0 flex-1 text-sm">
+        <p className="font-semibold">
+          <span className="sr-only">{style.label}: </span>
+          {title}
+        </p>
+        <p className="text-ink-muted">{detail}</p>
+      </div>
+      {onSelect ? (
+        <button
+          type="button"
+          className="shrink-0 self-center text-sm font-semibold text-teal-dark underline"
+          onClick={onSelect}
+        >
+          View
+        </button>
+      ) : null}
+    </div>
+  );
 }
 
-function names(channels: Channel[]): string {
-  const labels = channels.map((channel) => channel.label);
-  if (labels.length <= 1) return labels.join("");
-  return `${labels.slice(0, -1).join(", ")} and ${labels[labels.length - 1]}`;
+function EventTimeline({
+  attribution,
+  focus,
+  markers,
+  onSelectTime,
+}: {
+  attribution: ResearchAttribution;
+  focus: NonNullable<ReturnType<typeof timeFocus>>;
+  markers: EegAnnotationEvent[];
+  onSelectTime: (seconds: number) => void;
+}) {
+  const span = Math.max(focus.contextEnd - focus.contextStart, 1e-6);
+  const position = (seconds: number) =>
+    `${Math.min(100, Math.max(0, (100 * (seconds - focus.contextStart)) / span))}%`;
+  const flagLeft = position(attribution.windowStartSeconds);
+  const flagWidth = `${Math.max(
+    1,
+    (100 * (attribution.windowEndSeconds - attribution.windowStartSeconds)) /
+      span,
+  )}%`;
+  const visibleMarkers = nearbyMarkers(attribution, markers).filter(
+    ({ event }) =>
+      event.onsetSeconds >= focus.contextStart &&
+      event.onsetSeconds <= focus.contextEnd,
+  );
+
+  return (
+    <section
+      className="border-t border-rule px-4 py-4"
+      aria-label="When it mattered"
+    >
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <h3 className="text-sm font-semibold">When it mattered</h3>
+        <button
+          type="button"
+          className="text-sm text-teal-dark underline"
+          onClick={() => onSelectTime(focus.peakStart)}
+        >
+          Most important moment: {clock(focus.peakStart)}–{clock(focus.peakEnd)}
+        </button>
+      </div>
+      <div className="relative mt-3 h-14">
+        <div
+          className="absolute top-0 h-full rounded border-2 border-amber bg-amber-soft/60"
+          style={{ left: flagLeft, width: flagWidth }}
+          aria-hidden="true"
+        />
+        <div className="absolute inset-x-0 top-3 flex h-8 overflow-hidden rounded">
+          {attribution.timeBins.map((bin, binIndex) => {
+            const seconds = attribution.windowStartSeconds + bin.startSeconds;
+            return (
+              <button
+                type="button"
+                key={bin.startSeconds}
+                className="h-full flex-1 bg-teal"
+                style={{ opacity: 0.1 + 0.85 * focus.intensities[binIndex] }}
+                aria-label={`View EEG at ${clock(seconds)}`}
+                title={clock(seconds)}
+                onClick={() => onSelectTime(seconds)}
+              />
+            );
+          })}
+        </div>
+        {visibleMarkers.map(({ event }) => (
+          <div
+            key={`${event.kind}-${event.onsetSeconds}`}
+            className={`absolute top-0 h-full w-0.5 ${event.kind === "seizure_event" ? "bg-red" : "bg-ink-muted"}`}
+            style={{ left: position(event.onsetSeconds) }}
+            title={`${markerLabel(event)} at ${clock(event.onsetSeconds)}`}
+          />
+        ))}
+      </div>
+      <div className="mt-1 flex justify-between text-xs text-ink-muted">
+        <span>{clock(focus.contextStart)}</span>
+        <span>{clock(focus.contextEnd)}</span>
+      </div>
+      <ul className="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-xs text-ink-muted">
+        <li className="inline-flex items-center gap-1.5">
+          <span
+            className="inline-block h-3 w-5 rounded-sm border-2 border-amber bg-amber-soft"
+            aria-hidden="true"
+          />
+          AI flag
+        </li>
+        <li className="inline-flex items-center gap-1.5">
+          <span
+            className="inline-block h-3 w-5 rounded-sm bg-teal"
+            aria-hidden="true"
+          />
+          Darker = AI paid more attention
+        </li>
+        {visibleMarkers.length ? (
+          <li className="inline-flex items-center gap-1.5">
+            <span
+              className="inline-block h-3 w-0.5 bg-ink-muted"
+              aria-hidden="true"
+            />
+            Recording marker
+          </li>
+        ) : null}
+        <li>Click anywhere on the strip to view that moment.</li>
+      </ul>
+    </section>
+  );
 }
 
-function sides(channels: Channel[]): string {
-  const unique = new Set(channels.map((channel) => sideOf(channel.label)));
-  return unique.size === 1 ? ` (${[...unique][0]} side)` : "";
-}
-
-/** 10-20 convention: odd numbers left, even right, "z" midline. */
-export function sideOf(label: string): "left" | "right" | "midline" {
-  const last = label.slice(-1).toLowerCase();
-  if (last === "z") return "midline";
-  const digit = Number(last);
-  if (Number.isNaN(digit)) return "midline";
-  return digit % 2 === 1 ? "left" : "right";
-}
-
-function signed(value: number): string {
-  return `${value >= 0 ? "+" : "−"}${Math.abs(value).toFixed(3)}`;
-}
-
-function clock(seconds: number): string {
-  const total = Math.max(0, Math.round(seconds));
-  const hours = Math.floor(total / 3600);
-  const minutes = Math.floor((total % 3600) / 60);
-  const secs = total % 60;
-  const mm = String(minutes).padStart(hours ? 2 : 1, "0");
-  const ss = String(secs).padStart(2, "0");
-  return hours ? `${hours}:${mm}:${ss}` : `${mm}:${ss}`;
+function TechnicalDetails({
+  attribution,
+}: {
+  attribution: ResearchAttribution;
+}) {
+  const totalInfluence =
+    attribution.channelScores.reduce(
+      (sum, channel) => sum + channel.meanAbsoluteAttribution,
+      0,
+    ) || 1;
+  return (
+    <details className="mt-2">
+      <summary className="cursor-pointer">Technical details</summary>
+      <p className="mt-2">
+        Method: Integrated Gradients (share of attention per electrode) with an
+        electrode-removal check (change in AI score when the electrode is
+        removed). Attention shows how strongly the AI responded to an electrode
+        in either direction; the removal check shows the direction. Peak score{" "}
+        {attribution.score.toFixed(3)}, alert level{" "}
+        {attribution.threshold.toFixed(2)}. Uncalibrated research output.
+      </p>
+      <table className="mt-2 w-full max-w-lg text-left">
+        <thead>
+          <tr>
+            <th className="py-1 font-semibold">Electrode</th>
+            <th className="py-1 font-semibold">Region</th>
+            <th className="py-1 font-semibold">Share of attention</th>
+            <th className="py-1 font-semibold">Score change if removed</th>
+          </tr>
+        </thead>
+        <tbody>
+          {[...attribution.channelScores]
+            .sort(
+              (a, b) => b.meanAbsoluteAttribution - a.meanAbsoluteAttribution,
+            )
+            .map((channel) => {
+              const change = scoreChangeIfRemoved(channel);
+              return (
+                <tr key={channel.label} className="border-t border-rule">
+                  <td className="py-1">{channel.label}</td>
+                  <td className="py-1">{regionName(channel.label)}</td>
+                  <td className="py-1">
+                    {(
+                      (100 * channel.meanAbsoluteAttribution) /
+                      totalInfluence
+                    ).toFixed(1)}
+                    %
+                  </td>
+                  <td className="py-1">
+                    {channel.occlusionScoreDrop === undefined
+                      ? "–"
+                      : `${change >= 0 ? "+" : "−"}${Math.abs(change).toFixed(3)}`}
+                  </td>
+                </tr>
+              );
+            })}
+        </tbody>
+      </table>
+    </details>
+  );
 }
