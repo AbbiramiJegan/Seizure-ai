@@ -17,6 +17,7 @@ import type {
 } from "@/lib/types";
 import { Icon } from "./Icon";
 import { LoadingOrb } from "./LoadingOrb";
+import { ModelContributionSummary } from "./ModelContributionSummary";
 import { RecordingNavigator } from "./RecordingNavigator";
 import { PredictionTimeline } from "./PredictionTimeline";
 import { SignalViewer, type SignalSeekRequest } from "./SignalViewer";
@@ -703,15 +704,14 @@ function ResultContent({ recordId }: { recordId: string }) {
               seizure origin.
             </p>
             {result.researchAttributions.length ? (
-              result.researchAttributions.map((attribution) => {
-                const ranked = [...attribution.channelScores].sort(
-                  (left, right) =>
-                    right.meanAbsoluteAttribution -
-                    left.meanAbsoluteAttribution,
-                );
-                const top = ranked[0]?.meanAbsoluteAttribution || 1e-12;
-                const isIg = attribution.method === "integrated-gradients";
-                return (
+              result.researchAttributions.map((attribution) =>
+                attribution.method === "integrated-gradients" ? (
+                  <ModelContributionSummary
+                    key={attribution.windowIndex}
+                    attribution={attribution}
+                    onSelectTime={selectEegTime}
+                  />
+                ) : (
                   <div key={attribution.windowIndex} className="mt-4">
                     <button
                       type="button"
@@ -720,60 +720,23 @@ function ResultContent({ recordId }: { recordId: string }) {
                         selectEegTime(attribution.windowStartSeconds)
                       }
                     >
-                      {isIg ? "Flagged event" : "Window"}{" "}
-                      {attributionClock(attribution.windowStartSeconds)}–
-                      {attributionClock(attribution.windowEndSeconds)}
+                      Window {attribution.windowStartSeconds.toFixed(1)}–
+                      {attribution.windowEndSeconds.toFixed(1)} s
                     </button>
-                    <span className="ml-2 text-xs text-ink-muted">
-                      peak score {attribution.score.toFixed(3)} ·{" "}
-                      {isIg
-                        ? "Integrated Gradients, electrode occlusion check"
-                        : "SHAP gradient"}
-                    </span>
-                    {attribution.crossesModelWindowBoundary ? (
-                      <p className="mt-1 text-xs text-ink-muted">
-                        This event crosses a 60-second model window edge, where
-                        scores can be inflated. Review the waveform before
-                        relying on it.
-                      </p>
-                    ) : null}
-                    {isIg ? (
-                      <ol
-                        className="mt-2 grid gap-1 text-xs"
-                        aria-label="Electrode importance"
-                      >
-                        {ranked.slice(0, 8).map((channel) => (
-                          <li
-                            key={channel.label}
-                            className="grid grid-cols-[3rem_1fr_7rem] items-center gap-2"
-                          >
-                            <span>{channel.label}</span>
-                            <span className="h-2 rounded bg-black/10">
-                              <span
-                                className="block h-2 rounded bg-teal"
-                                style={{
-                                  width: `${(100 * channel.meanAbsoluteAttribution) / top}%`,
-                                }}
-                              />
-                            </span>
-                            <span className="text-ink-muted">
-                              {channel.occlusionScoreDrop === undefined
-                                ? ""
-                                : `silenced: ${channel.occlusionScoreDrop >= 0 ? "−" : "+"}${Math.abs(channel.occlusionScoreDrop).toFixed(3)}`}
-                            </span>
-                          </li>
-                        ))}
-                      </ol>
-                    ) : (
-                      <ol className="mt-2 flex flex-wrap gap-x-5 gap-y-2 text-xs">
-                        {ranked.map((channel) => (
+                    <ol className="mt-2 flex flex-wrap gap-x-5 gap-y-2 text-xs">
+                      {[...attribution.channelScores]
+                        .sort(
+                          (left, right) =>
+                            right.meanAbsoluteAttribution -
+                            left.meanAbsoluteAttribution,
+                        )
+                        .map((channel) => (
                           <li key={channel.label}>
                             {channel.label}:{" "}
                             {channel.meanAbsoluteAttribution.toPrecision(3)}
                           </li>
                         ))}
-                      </ol>
-                    )}
+                    </ol>
                     <div className="mt-3 flex" aria-label="Time attribution">
                       {attribution.timeBins.map((bin) => {
                         const magnitude = bin.channelScores.reduce(
@@ -796,7 +759,7 @@ function ResultContent({ recordId }: { recordId: string }) {
                             className="h-8 flex-1 bg-teal"
                             style={{ opacity: 0.2 + (0.8 * magnitude) / peak }}
                             aria-label={`Model contribution at ${(attribution.windowStartSeconds + bin.startSeconds).toFixed(2)} seconds`}
-                            title={`${attributionClock(attribution.windowStartSeconds + bin.startSeconds)} · ${magnitude.toPrecision(3)}`}
+                            title={`${(attribution.windowStartSeconds + bin.startSeconds).toFixed(2)} s · ${magnitude.toPrecision(3)}`}
                             onClick={() =>
                               selectEegTime(
                                 attribution.windowStartSeconds +
@@ -808,8 +771,8 @@ function ResultContent({ recordId }: { recordId: string }) {
                       })}
                     </div>
                   </div>
-                );
-              })
+                ),
+              )
             ) : (
               <p className="mt-3 text-sm text-ink-muted">
                 Attribution unavailable. A compatible model and reviewed
@@ -898,14 +861,4 @@ function ResultError({ message }: { message: string }) {
       </div>
     </div>
   );
-}
-
-function attributionClock(seconds: number): string {
-  const total = Math.max(0, Math.round(seconds));
-  const hours = Math.floor(total / 3600);
-  const minutes = Math.floor((total % 3600) / 60);
-  const secs = total % 60;
-  const mm = String(minutes).padStart(hours ? 2 : 1, "0");
-  const ss = String(secs).padStart(2, "0");
-  return hours ? `${hours}:${mm}:${ss}` : `${mm}:${ss}`;
 }
